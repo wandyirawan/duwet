@@ -17,6 +17,157 @@ fn salak_url() -> String {
     std::env::var("SALAK_URL").unwrap_or_else(|_| "http://localhost:8000".into())
 }
 
+/// Nama tampil manusiawi dari cache katalog salak (tiket #14):
+/// "Nama Produk (label: nilai)" bila keduanya ada, salah satu bila
+/// hanya satu yang terisi, "-" bila SKU asing/standalone.
+fn display_name(product_name: Option<&str>, variant_label: Option<&str>) -> String {
+    let name = product_name.map(str::trim).filter(|s| !s.is_empty());
+    let variant = variant_label.map(str::trim).filter(|s| !s.is_empty());
+    match (name, variant) {
+        (Some(n), Some(v)) => format!("{n} ({v})"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(v)) => v.to_string(),
+        (None, None) => "-".to_string(),
+    }
+}
+
+/// Terjemahkan error API salak `{"detail": ...}` (atau badan kosong
+/// dari middleware auth) menjadi pesan yang bisa ditindak staf gudang,
+/// bukan JSON mentah / "HTTP 400" polos.
+fn human_error(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(String::from));
+    if let Some(d) = detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return match d {
+            "Insufficient stock" => {
+                "Stok tidak cukup di lokasi ini untuk jumlah tersebut.".into()
+            }
+            "SKU not found" => {
+                "SKU tidak dikenal atau belum ada stoknya — periksa eja SKU, atau cari di tab Adjustment.".into()
+            }
+            "Internal server error" | "movement hilang" => {
+                format!("Server salak bermasalah (HTTP {status}) — coba lagi, bila tetap hubungi admin.")
+            }
+            "delta must not be zero" => {
+                "Delta tidak boleh 0 — isi angka koreksi, mis. 5 atau -2.".into()
+            }
+            "quantity must be a positive integer" => {
+                "Jumlah harus bilangan bulat positif.".into()
+            }
+            "location is required" | "warehouse_id is required" => {
+                "Lokasi wajib diisi (mis. 1 atau nama lokasi gudang).".into()
+            }
+            "opname_id is required" => "Opname belum punya ID — muat ulang sheet lalu kirim lagi.".into(),
+            _ => {
+                if let Some(sku) = d.strip_prefix("unknown sku:") {
+                    format!(
+                        "SKU {} tidak dikenal katalog — opname hanya menerima SKU yang dikenal katalog.",
+                        sku.trim()
+                    )
+                } else if let Some(sku) = d.strip_prefix("archived sku:") {
+                    format!("SKU {} sudah diarsipkan katalog — tidak bisa di-opname.", sku.trim())
+                } else if let Some(sku) = d.strip_prefix("duplicate sku in counts:") {
+                    format!("SKU {} tercatat dua kali dalam satu opname.", sku.trim())
+                } else if let Some(rest) = d.strip_prefix("qty_physical must not be negative:") {
+                    format!("Qty fisik tidak boleh negatif ({rest}).")
+                } else if let Some(rest) = d.strip_prefix("invalid sku:") {
+                    format!("SKU tidak sah: {} — SKU hanya huruf kecil, angka, dan strip.", rest.trim())
+                } else {
+                    format!("{d} (HTTP {status})")
+                }
+            }
+        };
+    }
+    match status {
+        401 => "Belum login atau sesi berakhir (401) — login ulang dengan akun yang berrole admin.".into(),
+        403 => "Izin ditolak (403) — role akun ini tidak boleh melakukan mutasi stok.".into(),
+        404 => "Data tidak ditemukan (404) — periksa SKU/lokasi lalu coba lagi.".into(),
+        400 => "Permintaan ditolak server (400) — periksa isian form.".into(),
+        500..=599 => format!("Server salak bermasalah (HTTP {status}) — coba lagi, bila tetap hubungi admin."),
+        _ => format!("HTTP {status}"),
+    }
+}
+
+/// Validasi form adjustment sebelum POST (delta bertanda, tiket #15).
+/// Mengembalikan (sku, delta, location) yang sudah di-trim.
+fn validate_adjust(sku: &str, delta: &str, location: &str) -> Result<(String, i64, String), String> {
+    let sku = sku.trim().to_string();
+    if sku.is_empty() {
+        return Err("SKU wajib dipilih dari daftar / diisi — ketik di kolom Search SKU lalu Enter.".into());
+    }
+    let delta: i64 = delta
+        .trim()
+        .parse()
+        .map_err(|_| "Delta harus angka bertanda, mis. 5 (tambah) atau -2 (kurang).".to_string())?;
+    if delta == 0 {
+        return Err("Delta tidak boleh 0 — isi angka koreksi, mis. 5 atau -2.".into());
+    }
+    let location = location.trim().to_string();
+    if location.is_empty() {
+        return Err("Lokasi wajib diisi (mis. 1 atau nama lokasi gudang).".into());
+    }
+    Ok((sku, delta, location))
+}
+
+/// Bangun counts POST /opname dari baris sheet: hanya baris yang
+/// qty fisiknya diisi yang dikirim; baris kosong = tidak diubah.
+fn build_opname_counts(rows: &[OpnameRow]) -> Result<Vec<(String, i64)>, String> {
+    let mut counts = Vec::new();
+    for row in rows {
+        let raw = row.qty_physical.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let qty: i64 = raw.parse().map_err(|_| {
+            format!(
+                "Qty fisik {} bukan angka: '{raw}' — isi bilangan bulat >= 0.",
+                row.sku
+            )
+        })?;
+        if qty < 0 {
+            return Err(format!("Qty fisik {} tidak boleh negatif: {qty}.", row.sku));
+        }
+        counts.push((row.sku.clone(), qty));
+    }
+    if counts.is_empty() {
+        return Err("Belum ada qty fisik yang diisi — ketik angka di baris yang dihitung.".into());
+    }
+    Ok(counts)
+}
+
+/// Ringkasan varians untuk layar konfirmasi opname:
+/// (baris terhitung, baris berubah, total delta).
+fn opname_variance(rows: &[OpnameRow]) -> (usize, usize, i64) {
+    let (counted, changed, total) = rows.iter().fold((0usize, 0usize, 0i64), |acc, r| {
+        match r.qty_physical.trim().parse::<i64>() {
+            Ok(physical) => {
+                let delta = physical.saturating_sub(r.qty_system);
+                (
+                    acc.0 + 1,
+                    acc.1 + usize::from(delta != 0),
+                    acc.2.saturating_add(delta),
+                )
+            }
+            Err(_) => acc,
+        }
+    });
+    (counted, changed, total)
+}
+
+/// ID opname baru (idempotency key klien, tiket #16) dari waktu +
+/// pid — unik per pengiriman tanpa dependensi uuid.
+fn make_opname_id_at(unix_secs: u64, millis: u32, pid: u32) -> String {
+    format!("opname-{unix_secs}-{millis:03}-{pid}")
+}
+
+fn new_opname_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    make_opname_id_at(now.as_secs(), now.subsec_millis(), std::process::id())
+}
+
 #[derive(Debug, Clone)]
 struct App {
     // Auth
@@ -48,7 +199,8 @@ struct App {
 
     // Check inventory
     ck_sku: String,
-    ck_result: Option<InventoryResult>,
+    ck_items: Vec<CheckItem>,
+    ck_status: String,
 
     // Focus on CRUD screen
     input_mode: InputMode,
@@ -90,6 +242,25 @@ struct App {
     pr_form_cat: String,
     pr_form_desc: String,
     pr_form_focus: PrFormFocus,
+
+    // Adjustment (salak POST /stock-adjust, tiket #15/#2)
+    adj_search: String,
+    adj_skus: Vec<KnownSkuRow>,
+    adj_selected_sku: Option<String>,
+    adj_delta: String,
+    adj_location: String,
+    adj_reference: String,
+    adj_notes: String,
+    adj_status: String,
+    adj_focus: AdjFocus,
+
+    // Opname-lite (salak GET /opname-sheet + POST /opname, tiket #16/#2)
+    op_location: String,
+    op_rows: Vec<OpnameRow>,
+    op_selected: usize,
+    op_status: String,
+    op_mode: OpMode,
+    op_opname_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,11 +286,56 @@ enum InputMode {
 }
 
 #[derive(Debug, Clone)]
-struct InventoryResult {
-    product_id: i32,
+struct CheckItem {
     sku: String,
-    name: String,
-    real_qty: i32,
+    product_name: Option<String>,
+    variant_label: Option<String>,
+    location: String,
+    qty: i64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[allow(dead_code)]
+struct KnownSkuRow {
+    sku: String,
+    status: Option<String>,
+    product_name: Option<String>,
+    variant_label: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[allow(dead_code)]
+struct OpnameSheetRow {
+    sku: String,
+    qty_system: i64,
+    product_name: Option<String>,
+    variant_label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OpnameRow {
+    sku: String,
+    product_name: Option<String>,
+    variant_label: Option<String>,
+    qty_system: i64,
+    qty_physical: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AdjFocus {
+    Search,
+    Delta,
+    Location,
+    Reference,
+    Notes,
+    Button,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum OpMode {
+    Setup,
+    Counting,
+    Confirm,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -133,7 +349,13 @@ struct TransactionRow {
     notes: Option<String>,
     created_at: String,
     product_name: Option<String>,
+    #[serde(default)]
+    variant_label: Option<String>,
     sku: Option<String>,
+    #[serde(default)]
+    location_from: Option<String>,
+    #[serde(default)]
+    location_to: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -207,12 +429,18 @@ enum PrFormFocus {
 impl App {
     fn new() -> Self {
         Self {
-            token: None,
+            // Token bisa dipasok operator via env (SALAK_TOKEN) untuk
+            // salak tanpa IAM / sesi eksternal; tanpa itu token diisi
+            // dari layar login (lihat handle_login_key).
+            token: std::env::var("SALAK_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
             login_email: String::new(),
             login_password: String::new(),
             login_error: String::new(),
             login_focus: LoginFocus::Email,
-            tabs: vec!["Stock In", "Stock Out", "Check", "Transactions", "Categories", "Warehouses", "Products"],
+            tabs: vec!["Stock In", "Stock Out", "Check", "Transactions", "Categories", "Warehouses", "Products", "Adjustment", "Opname"],
             active_tab: 0,
             si_sku: String::new(),
             si_qty: String::new(),
@@ -227,7 +455,8 @@ impl App {
             so_status: String::new(),
             so_focus: FormFocus::Sku,
             ck_sku: String::new(),
-            ck_result: None,
+            ck_items: vec![],
+            ck_status: String::new(),
             input_mode: InputMode::Normal,
             txn_rows: vec![],
             txn_scroll: 0,
@@ -259,6 +488,21 @@ impl App {
             pr_form_cat: String::new(),
             pr_form_desc: String::new(),
             pr_form_focus: PrFormFocus::Sku,
+            adj_search: String::new(),
+            adj_skus: vec![],
+            adj_selected_sku: None,
+            adj_delta: String::new(),
+            adj_location: String::new(),
+            adj_reference: String::new(),
+            adj_notes: String::new(),
+            adj_status: String::new(),
+            adj_focus: AdjFocus::Search,
+            op_location: String::new(),
+            op_rows: vec![],
+            op_selected: 0,
+            op_status: String::new(),
+            op_mode: OpMode::Setup,
+            op_opname_id: String::new(),
         }
     }
 }
@@ -298,19 +542,19 @@ where
     loop {
         terminal.draw(|f| ui(f, &mut app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind == KeyEventKind::Press {
-                if app.token.is_none() {
-                    handle_login_key(&mut app, key.code);
-                } else {
-                    handle_main_key(&mut app, key.code).await?;
-                }
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if app.token.is_none() {
+                handle_login_key(&mut app, key.code).await;
+            } else {
+                handle_main_key(&mut app, key.code).await?;
             }
         }
     }
 }
 
-fn handle_login_key(app: &mut App, key: KeyCode) {
+async fn handle_login_key(app: &mut App, key: KeyCode) {
     match key {
         KeyCode::Tab => {
             app.login_focus = match app.login_focus {
@@ -341,24 +585,22 @@ fn handle_login_key(app: &mut App, key: KeyCode) {
             _ => {}
         },
         KeyCode::Enter => {
-            if matches!(app.login_focus, LoginFocus::Button)
-                && !app.login_email.is_empty()
-                && !app.login_password.is_empty()
-            {
+            if !app.login_email.trim().is_empty() && !app.login_password.is_empty() {
                 app.login_error.clear();
                 let email = app.login_email.clone();
                 let password = app.login_password.clone();
-                tokio::spawn(async move {
-                    match login(&email, &password).await {
-                        Ok(token) => {
-                            // TODO: set token back to app via channel
-                            eprintln!("Login OK: {token}");
-                        }
-                        Err(e) => {
-                            eprintln!("Login ERR: {e}");
-                        }
+                // Token hasil login kini benar-benar disimpan ke app
+                // (sebelumnya hanya di-eprintln dari task lepas, jadi
+                // TUI tak pernah lolos layar login — lihat duwet#1).
+                match login(&email, &password).await {
+                    Ok(token) => {
+                        app.token = Some(token);
+                        app.login_password.clear();
                     }
-                });
+                    Err(e) => {
+                        app.login_error = e;
+                    }
+                }
             }
         }
         KeyCode::Esc => {
@@ -381,39 +623,65 @@ async fn login(_email: &str, _password: &str) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    if res.status().is_success() {
-        let body: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    let text = res.text().await.map_err(|e| e.to_string())?;
+    if (200..300).contains(&status) {
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         body["access_token"]
             .as_str()
             .map(String::from)
-            .ok_or("No token".into())
+            .ok_or("Respons login salak tidak berisi access_token.".into())
     } else {
-        Err(format!("Login failed: {}", res.status()))
+        Err(human_error(status, &text))
     }
+}
+
+/// Di tab Adjustment/Opname saat mode edit, digit adalah isi form
+/// (delta "-8", qty fisik "8"), bukan pintasan pindah tab. Esc
+/// mengembalikan mode Normal agar digit bisa pindah tab lagi.
+fn editing_new_tab(app: &App) -> bool {
+    app.input_mode == InputMode::Editing && matches!(app.active_tab, 7 | 8)
 }
 
 async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
     match key {
-        KeyCode::Char('1') => app.active_tab = 0,
-        KeyCode::Char('2') => app.active_tab = 1,
-        KeyCode::Char('3') => app.active_tab = 2,
-        KeyCode::Char('4') => app.active_tab = 3,
-        KeyCode::Char('5') => {
+        KeyCode::Char('1') if !editing_new_tab(app) => app.active_tab = 0,
+        KeyCode::Char('2') if !editing_new_tab(app) => app.active_tab = 1,
+        KeyCode::Char('3') if !editing_new_tab(app) => app.active_tab = 2,
+        KeyCode::Char('4') if !editing_new_tab(app) => app.active_tab = 3,
+        KeyCode::Char('5') if !editing_new_tab(app) => {
             app.active_tab = 4;
             if app.cat_rows.is_empty() {
                 fetch_categories(app).await?;
             }
         }
-        KeyCode::Char('6') => {
+        KeyCode::Char('6') if !editing_new_tab(app) => {
             app.active_tab = 5;
             if app.wh_rows.is_empty() {
                 fetch_warehouses(app).await?;
             }
         }
-        KeyCode::Char('7') => {
+        KeyCode::Char('7') if !editing_new_tab(app) => {
             app.active_tab = 6;
             if app.pr_rows.is_empty() {
                 search_products(app).await?;
+            }
+        }
+        KeyCode::Char('8') if !editing_new_tab(app) => {
+            app.active_tab = 7;
+            // Langsung mode edit: fokus awal Search, dan digit pertama
+            // (mis. SKU berawalan angka) harus mengetik, bukan pindah
+            // tab. Esc mengembalikan mode Normal untuk pindah tab.
+            app.input_mode = InputMode::Editing;
+            if app.adj_skus.is_empty() {
+                fetch_known_skus(app).await?;
+            }
+        }
+        KeyCode::Char('9') if !editing_new_tab(app) => {
+            app.active_tab = 8;
+            app.input_mode = InputMode::Editing;
+            if matches!(app.op_mode, OpMode::Counting | OpMode::Confirm) && app.op_rows.is_empty() {
+                app.op_mode = OpMode::Setup;
             }
         }
         KeyCode::Tab => {
@@ -436,6 +704,26 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                     PrFormFocus::CategoryId => PrFormFocus::Desc,
                     PrFormFocus::Desc => PrFormFocus::Sku,
                 };
+                return Ok(());
+            }
+            if app.active_tab == 7 {
+                app.adj_focus = match app.adj_focus {
+                    AdjFocus::Search => AdjFocus::Delta,
+                    AdjFocus::Delta => AdjFocus::Location,
+                    AdjFocus::Location => AdjFocus::Reference,
+                    AdjFocus::Reference => AdjFocus::Notes,
+                    AdjFocus::Notes => AdjFocus::Button,
+                    AdjFocus::Button => AdjFocus::Search,
+                };
+                return Ok(());
+            }
+            if app.active_tab == 8 {
+                // Tab = bolak-balik isi lokasi (Setup) <-> hitung (Counting).
+                if app.op_mode == OpMode::Counting {
+                    app.op_mode = OpMode::Setup;
+                } else if app.op_mode == OpMode::Setup && !app.op_rows.is_empty() {
+                    app.op_mode = OpMode::Counting;
+                }
                 return Ok(());
             }
             let focus = match app.active_tab {
@@ -470,6 +758,25 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                 };
                 return Ok(());
             }
+            if app.active_tab == 7 {
+                app.adj_focus = match app.adj_focus {
+                    AdjFocus::Search => AdjFocus::Button,
+                    AdjFocus::Delta => AdjFocus::Search,
+                    AdjFocus::Location => AdjFocus::Delta,
+                    AdjFocus::Reference => AdjFocus::Location,
+                    AdjFocus::Notes => AdjFocus::Reference,
+                    AdjFocus::Button => AdjFocus::Notes,
+                };
+                return Ok(());
+            }
+            if app.active_tab == 8 {
+                if app.op_mode == OpMode::Counting {
+                    app.op_mode = OpMode::Setup;
+                } else if app.op_mode == OpMode::Setup && !app.op_rows.is_empty() {
+                    app.op_mode = OpMode::Counting;
+                }
+                return Ok(());
+            }
             let focus = match app.active_tab {
                 0 => &mut app.si_focus,
                 1 => &mut app.so_focus,
@@ -502,6 +809,23 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                 app.pr_form_cost.clear();
                 app.pr_form_cat.clear();
                 app.pr_form_desc.clear();
+            }
+            if app.active_tab == 8 {
+                // Esc mundur satu langkah di opname; di Setup = bersihkan
+                // lokasi (input_mode sudah Normal dari atas arm ini).
+                match app.op_mode {
+                    OpMode::Confirm => {
+                        app.op_mode = OpMode::Counting;
+                        app.input_mode = InputMode::Editing;
+                    }
+                    OpMode::Counting => {
+                        app.op_mode = OpMode::Setup;
+                        app.input_mode = InputMode::Editing;
+                    }
+                    OpMode::Setup => {
+                        app.op_location.clear();
+                    }
+                }
             }
         }
         KeyCode::Enter => match app.active_tab {
@@ -585,6 +909,31 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                     _ => {}
                 }
             }
+            7 => {
+                if matches!(app.adj_focus, AdjFocus::Search) {
+                    confirm_adj_sku(app);
+                } else if matches!(app.adj_focus, AdjFocus::Button) {
+                    submit_adjust(app).await?;
+                }
+            }
+            8 => match app.op_mode.clone() {
+                OpMode::Setup => {
+                    fetch_opname_sheet(app).await?;
+                }
+                OpMode::Counting => match build_opname_counts(&app.op_rows) {
+                    Ok(_) => {
+                        app.op_opname_id = new_opname_id();
+                        app.op_mode = OpMode::Confirm;
+                        app.op_status = "Periksa varians, Enter = kirim opname, Esc = kembali hitung".into();
+                    }
+                    Err(msg) => {
+                        app.op_status = format!("ERR: {msg}");
+                    }
+                },
+                OpMode::Confirm => {
+                    submit_opname(app).await?;
+                }
+            },
             _ => {}
         },
         KeyCode::Up => {
@@ -600,6 +949,12 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
             if app.active_tab == 6 && app.pr_scroll > 0 {
                 app.pr_scroll -= 1;
             }
+            if app.active_tab == 7 {
+                move_adj_selection(app, -1);
+            }
+            if app.active_tab == 8 && app.op_selected > 0 {
+                app.op_selected -= 1;
+            }
         }
         KeyCode::Down => {
             if app.active_tab == 3 {
@@ -613,6 +968,15 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
             }
             if app.active_tab == 6 {
                 app.pr_scroll += 1;
+            }
+            if app.active_tab == 7 {
+                move_adj_selection(app, 1);
+            }
+            if app.active_tab == 8
+                && !app.op_rows.is_empty()
+                && app.op_selected + 1 < app.op_rows.len()
+            {
+                app.op_selected += 1;
             }
         }
         KeyCode::Char(c) => {
@@ -645,12 +1009,11 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                         if c == 'n' {
                             app.cat_mode = CategoryMode::Create;
                             app.cat_name.clear();
-                        } else if c == 'd' {
-                            if let Some(id) = app.cat_selected {
-                                if let Some(cat) = app.cat_rows.iter().find(|r| r.id == id) {
-                                    app.cat_mode = CategoryMode::DeleteConfirm(id, cat.name.clone());
-                                }
-                            }
+                        } else if c == 'd'
+                            && let Some(id) = app.cat_selected
+                            && let Some(cat) = app.cat_rows.iter().find(|r| r.id == id)
+                        {
+                            app.cat_mode = CategoryMode::DeleteConfirm(id, cat.name.clone());
                         }
                     }
                 },
@@ -666,12 +1029,11 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                             app.wh_mode = WhMode::Create;
                             app.wh_name.clear();
                             app.wh_location.clear();
-                        } else if c == 'd' {
-                            if let Some(id) = app.wh_selected {
-                                if let Some(wh) = app.wh_rows.iter().find(|r| r.id == id) {
-                                    app.wh_mode = WhMode::DeleteConfirm(id, wh.name.clone());
-                                }
-                            }
+                        } else if c == 'd'
+                            && let Some(id) = app.wh_selected
+                            && let Some(wh) = app.wh_rows.iter().find(|r| r.id == id)
+                        {
+                            app.wh_mode = WhMode::DeleteConfirm(id, wh.name.clone());
                         }
                     }
                 },
@@ -687,21 +1049,19 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                                 app.pr_form_cat.clear();
                                 app.pr_form_desc.clear();
                                 app.pr_form_focus = PrFormFocus::Sku;
-                            } else if c == 'e' {
-                                if let Some(id) = app.pr_selected {
-                                    if let Some(pr) = app.pr_rows.iter().find(|r| r.id == id) {
-                                        app.pr_form_sku = pr.sku.clone();
-                                        app.pr_form_name = pr.name.clone();
-                                        app.pr_mode = PrMode::Edit(id);
-                                        app.pr_form_focus = PrFormFocus::Sku;
-                                    }
-                                }
-                            } else if c == 'd' {
-                                if let Some(id) = app.pr_selected {
-                                    if let Some(pr) = app.pr_rows.iter().find(|r| r.id == id) {
-                                        app.pr_mode = PrMode::DeleteConfirm(id, pr.name.clone());
-                                    }
-                                }
+                            } else if c == 'e'
+                                && let Some(id) = app.pr_selected
+                                && let Some(pr) = app.pr_rows.iter().find(|r| r.id == id)
+                            {
+                                app.pr_form_sku = pr.sku.clone();
+                                app.pr_form_name = pr.name.clone();
+                                app.pr_mode = PrMode::Edit(id);
+                                app.pr_form_focus = PrFormFocus::Sku;
+                            } else if c == 'd'
+                                && let Some(id) = app.pr_selected
+                                && let Some(pr) = app.pr_rows.iter().find(|r| r.id == id)
+                            {
+                                app.pr_mode = PrMode::DeleteConfirm(id, pr.name.clone());
                             } else {
                                 app.pr_search.push(c);
                             }
@@ -719,6 +1079,8 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                         _ => {}
                     }
                 }
+                7 => adj_push_char(app, c),
+                8 => op_push_char(app, c),
                 _ => {}
             }
         }
@@ -766,6 +1128,8 @@ async fn handle_main_key(app: &mut App, key: KeyCode) -> anyhow::Result<()> {
                     }
                 }
             }
+            7 => adj_pop_char(app),
+            8 => op_pop_char(app),
             _ => {}
         },
         _ => {}
@@ -814,6 +1178,135 @@ fn pop_field(
     }
 }
 
+/// SKU dikenal yang cocok dengan kata cari adjustment (sku, nama
+/// produk, atau label varian — tak sensitif huruf besar/kecil).
+fn adj_filtered(app: &App) -> Vec<&KnownSkuRow> {
+    let q = app.adj_search.trim().to_lowercase();
+    app.adj_skus
+        .iter()
+        .filter(|r| {
+            q.is_empty()
+                || r.sku.to_lowercase().contains(&q)
+                || r.product_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&q))
+                || r.variant_label
+                    .as_deref()
+                    .is_some_and(|v| v.to_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+fn ensure_adj_selection(app: &mut App) {
+    let filtered: Vec<String> = adj_filtered(app).iter().map(|r| r.sku.clone()).collect();
+    let selected_ok = app
+        .adj_selected_sku
+        .as_ref()
+        .is_some_and(|s| filtered.contains(s));
+    if !selected_ok {
+        app.adj_selected_sku = filtered.first().cloned();
+    }
+}
+
+fn move_adj_selection(app: &mut App, delta: i32) {
+    let filtered: Vec<String> = adj_filtered(app).iter().map(|r| r.sku.clone()).collect();
+    if filtered.is_empty() {
+        return;
+    }
+    let cur = app
+        .adj_selected_sku
+        .as_ref()
+        .and_then(|s| filtered.iter().position(|x| x == s))
+        .unwrap_or(0);
+    let next = (cur as i32 + delta).clamp(0, filtered.len() as i32 - 1) as usize;
+    app.adj_selected_sku = Some(filtered[next].clone());
+}
+
+/// Enter di kolom Search: kunci SKU terpilih (atau teks apa adanya
+/// bila katalog salak kosong) lalu lanjut ke kolom Delta.
+fn confirm_adj_sku(app: &mut App) {
+    ensure_adj_selection(app);
+    if app.adj_selected_sku.is_none() {
+        let typed = app.adj_search.trim().to_string();
+        if typed.is_empty() {
+            app.adj_status =
+                "ERR: Pilih SKU dulu — ketik untuk menyaring daftar SKU dikenal, ↑↓ untuk memilih.".into();
+            return;
+        }
+        app.adj_selected_sku = Some(typed);
+    }
+    app.adj_focus = AdjFocus::Delta;
+    app.input_mode = InputMode::Editing;
+}
+
+fn adj_push_char(app: &mut App, c: char) {
+    match app.adj_focus {
+        AdjFocus::Search => {
+            app.adj_search.push(c);
+            ensure_adj_selection(app);
+        }
+        AdjFocus::Delta => {
+            if c.is_ascii_digit() || c == '+' || c == '-' {
+                app.adj_delta.push(c);
+            }
+        }
+        AdjFocus::Location => app.adj_location.push(c),
+        AdjFocus::Reference => app.adj_reference.push(c),
+        AdjFocus::Notes => app.adj_notes.push(c),
+        AdjFocus::Button => {}
+    }
+}
+
+fn adj_pop_char(app: &mut App) {
+    match app.adj_focus {
+        AdjFocus::Search => {
+            app.adj_search.pop();
+            ensure_adj_selection(app);
+        }
+        AdjFocus::Delta => {
+            app.adj_delta.pop();
+        }
+        AdjFocus::Location => {
+            app.adj_location.pop();
+        }
+        AdjFocus::Reference => {
+            app.adj_reference.pop();
+        }
+        AdjFocus::Notes => {
+            app.adj_notes.pop();
+        }
+        AdjFocus::Button => {}
+    }
+}
+
+fn op_push_char(app: &mut App, c: char) {
+    match app.op_mode {
+        OpMode::Setup => app.op_location.push(c),
+        OpMode::Counting => {
+            if c.is_ascii_digit()
+                && let Some(row) = app.op_rows.get_mut(app.op_selected)
+            {
+                row.qty_physical.push(c);
+            }
+        }
+        OpMode::Confirm => {}
+    }
+}
+
+fn op_pop_char(app: &mut App) {
+    match app.op_mode {
+        OpMode::Setup => {
+            app.op_location.pop();
+        }
+        OpMode::Counting => {
+            if let Some(row) = app.op_rows.get_mut(app.op_selected) {
+                row.qty_physical.pop();
+            }
+        }
+        OpMode::Confirm => {}
+    }
+}
+
 async fn stock_in(app: &mut App) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     let token = app.token.as_deref().unwrap_or("");
@@ -839,8 +1332,9 @@ async fn stock_in(app: &mut App) -> anyhow::Result<()> {
             app.si_ref.clear();
         }
         Ok(r) => {
+            let status = r.status().as_u16();
             let body = r.text().await.unwrap_or_default();
-            app.si_status = format!("ERR: {body}");
+            app.si_status = format!("ERR: {}", human_error(status, &body));
         }
         Err(e) => app.si_status = format!("ERR: {e}"),
     }
@@ -872,8 +1366,9 @@ async fn stock_out(app: &mut App) -> anyhow::Result<()> {
             app.so_ref.clear();
         }
         Ok(r) => {
+            let status = r.status().as_u16();
             let body = r.text().await.unwrap_or_default();
-            app.so_status = format!("ERR: {body}");
+            app.so_status = format!("ERR: {}", human_error(status, &body));
         }
         Err(e) => app.so_status = format!("ERR: {e}"),
     }
@@ -883,8 +1378,14 @@ async fn stock_out(app: &mut App) -> anyhow::Result<()> {
 async fn check_inventory(app: &mut App) -> anyhow::Result<()> {
     let client = reqwest::Client::new();
     let token = app.token.as_deref().unwrap_or("");
+    let sku = app.ck_sku.trim().to_string();
+    if sku.is_empty() {
+        app.ck_items.clear();
+        app.ck_status = "ERR: SKU wajib diisi dulu — ketik SKU lalu Enter.".into();
+        return Ok(());
+    }
 
-    let url = format!("{}/inventory?sku={}", salak_url(), app.ck_sku);
+    let url = format!("{}/inventory?sku={}", salak_url(), urlencoding(&sku));
     let res = client
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
@@ -894,29 +1395,39 @@ async fn check_inventory(app: &mut App) -> anyhow::Result<()> {
     match res {
         Ok(r) if r.status().is_success() => {
             let body: serde_json::Value = r.json().await.unwrap_or_default();
-            let items = body.as_array().and_then(|a| a.first());
-            app.ck_result = items.map(|i| InventoryResult {
-                product_id: i["product_id"].as_i64().unwrap_or(0) as i32,
-                sku: i["sku"].as_str().unwrap_or("-").into(),
-                name: i["name"].as_str().unwrap_or("-").into(),
-                real_qty: i["real_qty"].as_i64().unwrap_or(0) as i32,
-            });
+            app.ck_items = body
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|i| CheckItem {
+                            sku: i["sku"].as_str().unwrap_or(&sku).into(),
+                            // Salak baru: product_name/variant_label (#14);
+                            // `name` = toleransi server lama.
+                            product_name: i["product_name"]
+                                .as_str()
+                                .or_else(|| i["name"].as_str())
+                                .map(String::from),
+                            variant_label: i["variant_label"].as_str().map(String::from),
+                            location: i["location"].as_str().unwrap_or("-").into(),
+                            qty: i["real_qty"]
+                                .as_i64()
+                                .or_else(|| i["qty"].as_i64())
+                                .unwrap_or(0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            app.ck_status = format!("{} lokasi untuk {}", app.ck_items.len(), sku);
         }
-        Ok(_) => {
-            app.ck_result = Some(InventoryResult {
-                product_id: 0,
-                sku: "ERR".into(),
-                name: "Not found or error".into(),
-                real_qty: 0,
-            });
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap_or_default();
+            app.ck_items.clear();
+            app.ck_status = format!("ERR: {}", human_error(status, &body));
         }
         Err(e) => {
-            app.ck_result = Some(InventoryResult {
-                product_id: 0,
-                sku: "ERR".into(),
-                name: e.to_string(),
-                real_qty: 0,
-            });
+            app.ck_items.clear();
+            app.ck_status = format!("ERR: Tidak bisa menghubungi salak ({e})");
         }
     }
     Ok(())
@@ -945,9 +1456,278 @@ async fn fetch_transactions(app: &mut App) -> anyhow::Result<()> {
             }
         }
         Ok(r) => {
-            app.txn_status = format!("HTTP {}", r.status());
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap_or_default();
+            app.txn_status = format!("ERR: {}", human_error(status, &body));
         }
-        Err(e) => app.txn_status = format!("ERR: {e}"),
+        Err(e) => app.txn_status = format!("ERR: Tidak bisa menghubungi salak ({e})"),
+    }
+    Ok(())
+}
+
+/// Muat semua SKU dikenal salak (GET /known-skus, paging 500/halaman)
+/// untuk pilihan SKU di tab Adjustment.
+async fn fetch_known_skus(app: &mut App) -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+    let token = app.token.as_deref().unwrap_or("").to_string();
+    let mut rows: Vec<KnownSkuRow> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let url = format!("{}/known-skus?limit=500&offset={offset}", salak_url());
+        let res = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => {
+                match r.json::<Vec<KnownSkuRow>>().await {
+                    Ok(page) => {
+                        let n = page.len();
+                        rows.extend(page);
+                        if n < 500 || rows.len() >= 10_000 {
+                            break;
+                        }
+                        offset += n;
+                    }
+                    Err(e) => {
+                        app.adj_status = format!("ERR: Respons salak tidak terbaca ({e})");
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let body = r.text().await.unwrap_or_default();
+                app.adj_status = format!("ERR: {}", human_error(status, &body));
+                return Ok(());
+            }
+            Err(e) => {
+                app.adj_status = format!("ERR: Tidak bisa menghubungi salak ({e})");
+                return Ok(());
+            }
+        }
+    }
+    app.adj_skus = rows;
+    ensure_adj_selection(app);
+    app.adj_status = if app.adj_skus.is_empty() {
+        "Belum ada SKU dikenal dari katalog — ketik SKU manual di Search lalu Enter.".into()
+    } else {
+        format!("{} SKU dikenal — ketik untuk menyaring, ↑↓ memilih, Enter lanjut.", app.adj_skus.len())
+    };
+    Ok(())
+}
+
+/// POST /stock-adjust (delta bertanda, tiket #15 salak).
+async fn submit_adjust(app: &mut App) -> anyhow::Result<()> {
+    ensure_adj_selection(app);
+    let sku = app
+        .adj_selected_sku
+        .clone()
+        .unwrap_or_else(|| app.adj_search.trim().to_string());
+    let (sku, delta, location) = match validate_adjust(&sku, &app.adj_delta, &app.adj_location) {
+        Ok(v) => v,
+        Err(msg) => {
+            app.adj_status = format!("ERR: {msg}");
+            return Ok(());
+        }
+    };
+    let known_name = app
+        .adj_skus
+        .iter()
+        .find(|r| r.sku == sku)
+        .map(|r| display_name(r.product_name.as_deref(), r.variant_label.as_deref()));
+
+    let mut payload = serde_json::json!({
+        "sku": sku,
+        "delta": delta,
+        "location": location,
+    });
+    let reference = app.adj_reference.trim().to_string();
+    if !reference.is_empty() {
+        payload["reference"] = serde_json::Value::String(reference);
+    }
+    let notes = app.adj_notes.trim().to_string();
+    if !notes.is_empty() {
+        payload["notes"] = serde_json::Value::String(notes);
+    }
+
+    let client = reqwest::Client::new();
+    let token = app.token.as_deref().unwrap_or("");
+    let res = client
+        .post(format!("{}/stock-adjust", salak_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&payload)
+        .send()
+        .await;
+
+    match res {
+        Ok(r) if r.status().is_success() => {
+            let name_suffix = known_name
+                .filter(|n| n != "-")
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default();
+            app.adj_status = format!(
+                "OK: adjust {delta:+} {sku}{name_suffix} @ {location}",
+            );
+            app.adj_delta.clear();
+            app.adj_reference.clear();
+            app.adj_notes.clear();
+            app.adj_focus = AdjFocus::Delta;
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap_or_default();
+            app.adj_status = format!("ERR: {}", human_error(status, &body));
+        }
+        Err(e) => {
+            app.adj_status = format!("ERR: Tidak bisa menghubungi salak ({e})");
+        }
+    }
+    Ok(())
+}
+
+/// Muat sheet opname satu lokasi (GET /opname-sheet, paging 500/halaman).
+async fn fetch_opname_sheet(app: &mut App) -> anyhow::Result<()> {
+    let location = app.op_location.trim().to_string();
+    if location.is_empty() {
+        app.op_status = "ERR: Lokasi wajib diisi dulu (mis. 1 atau nama lokasi gudang), lalu Enter.".into();
+        return Ok(());
+    }
+    // Sheet lama (lokasi lain / hitungan sebelumnya) tidak pernah
+    // ditampilkan di bawah lokasi baru, walau fetch ini gagal.
+    app.op_rows.clear();
+    app.op_selected = 0;
+    app.op_mode = OpMode::Setup;
+
+    let client = reqwest::Client::new();
+    let token = app.token.as_deref().unwrap_or("").to_string();
+    let mut rows: Vec<OpnameRow> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let url = format!(
+            "{}/opname-sheet?location={}&limit=500&offset={offset}",
+            salak_url(),
+            urlencoding(&location)
+        );
+        let res = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => {
+                match r.json::<Vec<OpnameSheetRow>>().await {
+                    Ok(page) => {
+                        let n = page.len();
+                        rows.extend(page.into_iter().map(|r| OpnameRow {
+                            sku: r.sku,
+                            product_name: r.product_name,
+                            variant_label: r.variant_label,
+                            qty_system: r.qty_system,
+                            qty_physical: String::new(),
+                        }));
+                        if n < 500 || rows.len() >= 10_000 {
+                            break;
+                        }
+                        offset += n;
+                    }
+                    Err(e) => {
+                        app.op_status = format!("ERR: Respons salak tidak terbaca ({e})");
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let body = r.text().await.unwrap_or_default();
+                app.op_status = format!("ERR: {}", human_error(status, &body));
+                return Ok(());
+            }
+            Err(e) => {
+                app.op_status = format!("ERR: Tidak bisa menghubungi salak ({e})");
+                return Ok(());
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        app.op_rows.clear();
+        app.op_status = format!(
+            "ERR: Sheet lokasi {location} kosong — salak belum punya SKU dikenal dari katalog (known_skus kosong)."
+        );
+        return Ok(());
+    }
+    app.op_rows = rows;
+    app.op_selected = 0;
+    app.op_opname_id = new_opname_id();
+    app.op_mode = OpMode::Counting;
+    app.input_mode = InputMode::Editing;
+    app.op_status = format!(
+        "{} SKU di sheet {location} — ↑↓ pindah baris, ketik qty fisik, Enter = ringkasan varians.",
+        app.op_rows.len()
+    );
+    Ok(())
+}
+
+/// POST /opname (satu tx varians, idempotent per opname_id, tiket #16).
+async fn submit_opname(app: &mut App) -> anyhow::Result<()> {
+    let counts = match build_opname_counts(&app.op_rows) {
+        Ok(c) => c,
+        Err(msg) => {
+            app.op_status = format!("ERR: {msg}");
+            app.op_mode = OpMode::Counting;
+            return Ok(());
+        }
+    };
+    if app.op_opname_id.trim().is_empty() {
+        app.op_opname_id = new_opname_id();
+    }
+    let payload = serde_json::json!({
+        "opname_id": app.op_opname_id,
+        "location": app.op_location.trim(),
+        "counts": counts
+            .iter()
+            .map(|(sku, qty)| serde_json::json!({ "sku": sku, "qty_physical": qty }))
+            .collect::<Vec<_>>(),
+    });
+
+    let client = reqwest::Client::new();
+    let token = app.token.as_deref().unwrap_or("");
+    let res = client
+        .post(format!("{}/opname", salak_url()))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&payload)
+        .send()
+        .await;
+
+    match res {
+        Ok(r) if r.status().is_success() => {
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let duplicate = body["duplicate"].as_bool().unwrap_or(false);
+            let applied = body["movements_applied"].as_i64().unwrap_or(0);
+            let location = app.op_location.trim().to_string();
+            if duplicate {
+                app.op_status =
+                    format!("Opname {} sudah pernah diterapkan (duplicate) — tidak ada movement baru.", app.op_opname_id);
+            } else {
+                app.op_status =
+                    format!("OK: opname terkirim ke {location} — {applied} movement varians diterapkan.");
+            }
+            app.op_rows.clear();
+            app.op_selected = 0;
+            app.op_opname_id.clear();
+            app.op_mode = OpMode::Setup;
+            app.input_mode = InputMode::Editing;
+        }
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let body = r.text().await.unwrap_or_default();
+            app.op_status = format!("ERR: {}", human_error(status, &body));
+        }
+        Err(e) => {
+            app.op_status = format!("ERR: Tidak bisa menghubungi salak ({e})");
+        }
     }
     Ok(())
 }
@@ -1226,11 +2006,12 @@ async fn search_products(app: &mut App) -> anyhow::Result<()> {
 }
 
 fn urlencoding(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
-            ' ' => "+".into(),
-            _ => format!("%{:02X}", c as u8),
+    // Byte-wise agar karakter non-ASCII ter-encode UTF-8 dengan benar.
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{b:02X}"),
         })
         .collect()
 }
@@ -1455,33 +2236,54 @@ fn login_ui(f: &mut Frame, app: &App) {
 fn main_ui(f: &mut Frame, app: &App) {
     let area = f.area();
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)].as_ref())
-        .split(area);
-
-    // Tabs
-    let titles: Vec<Line> = app
+    // Bar tab: satu baris bila muat, dua baris bila sempit (PC gudang
+    // sering 80-120 kolom; 9 tab satu baris akan terpotong).
+    let one_line_width: usize = app
         .tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| {
+        .map(|(i, t)| format!(" {t} [{i}] |").len())
+        .sum::<usize>()
+        + 4;
+    let narrow = (one_line_width as u16) > area.width.saturating_sub(2);
+    let header_height = if narrow { 4 } else { 3 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_height), Constraint::Min(0)].as_ref())
+        .split(area);
+
+    let tab_line = |range: std::ops::Range<usize>| -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for i in range {
+            let t = app.tabs[i];
             let style = if i == app.active_tab {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Gray)
             };
-            Line::from(format!(" {t} [{i}] ")).style(style)
-        })
-        .collect();
+            spans.push(Span::styled(format!(" {t} [{i}] "), style));
+            spans.push(Span::raw("|"));
+        }
+        Line::from(spans)
+    };
 
-    let tabs = Tabs::new(titles)
-        .block(Block::default().title(" Duwet ").borders(Borders::ALL))
-        .highlight_style(Style::default().fg(Color::Cyan))
-        .divider("|");
-    f.render_widget(tabs, chunks[0]);
+    if narrow {
+        let half = app.tabs.len().div_ceil(2);
+        let lines = vec![tab_line(0..half), tab_line(half..app.tabs.len())];
+        f.render_widget(
+            Paragraph::new(Text::from(lines))
+                .block(Block::default().title(" Duwet ").borders(Borders::ALL)),
+            chunks[0],
+        );
+    } else {
+        let titles: Vec<Line> = (0..app.tabs.len()).map(|i| tab_line(i..i + 1)).collect();
+        let tabs = Tabs::new(titles)
+            .block(Block::default().title(" Duwet ").borders(Borders::ALL))
+            .highlight_style(Style::default().fg(Color::Cyan))
+            .divider("|");
+        f.render_widget(tabs, chunks[0]);
+    }
 
     match app.active_tab {
         0 => stock_in_ui(f, app, chunks[1]),
@@ -1491,6 +2293,8 @@ fn main_ui(f: &mut Frame, app: &App) {
         4 => categories_ui(f, app, chunks[1]),
         5 => warehouses_ui(f, app, chunks[1]),
         6 => products_ui(f, app, chunks[1]),
+        7 => adjustment_ui(f, app, chunks[1]),
+        8 => opname_ui(f, app, chunks[1]),
         _ => {}
     }
 }
@@ -1647,7 +2451,7 @@ fn check_ui(f: &mut Frame, app: &App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .constraints([Constraint::Length(3), Constraint::Length(1), Constraint::Min(0)])
         .split(area);
 
     let block = Block::default()
@@ -1659,32 +2463,52 @@ fn check_ui(f: &mut Frame, app: &App, area: Rect) {
         chunks[0],
     );
 
-    if let Some(ref result) = app.ck_result {
-        let rows = vec![
-            Line::from(format!("  Product ID : {}", result.product_id)),
-            Line::from(format!("  SKU        : {}", result.sku)),
-            Line::from(format!("  Name       : {}", result.name)),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  Stock      : {} pcs", result.real_qty),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        ];
-        f.render_widget(
-            Paragraph::new(Text::from(rows))
-                .block(Block::default().title(" Result ").borders(Borders::ALL)),
-            chunks[1],
-        );
+    let status_style = if app.ck_status.starts_with("ERR") {
+        Style::default().fg(Color::Red)
+    } else if !app.ck_status.is_empty() {
+        Style::default().fg(Color::Green)
     } else {
+        Style::default()
+    };
+    f.render_widget(
+        Paragraph::new(app.ck_status.as_str()).style(status_style),
+        chunks[1],
+    );
+
+    if app.ck_items.is_empty() {
         f.render_widget(
             Paragraph::new("Press Enter to check inventory")
                 .style(Style::default().fg(Color::DarkGray))
                 .alignment(Alignment::Center),
-            chunks[1],
+            chunks[2],
         );
+        return;
     }
+
+    let mut rows: Vec<Line> = Vec::new();
+    for item in &app.ck_items {
+        let name = display_name(item.product_name.as_deref(), item.variant_label.as_deref());
+        let name = if name == "-" {
+            "— nama belum dikenal katalog".to_string()
+        } else {
+            name
+        };
+        rows.push(Line::from(format!("  SKU     : {}", item.sku)));
+        rows.push(Line::from(format!("  Product : {name}")));
+        rows.push(Line::from(format!("  Lokasi  : {}", item.location)));
+        rows.push(Line::from(Span::styled(
+            format!("  Stock   : {} pcs", item.qty),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )));
+        rows.push(Line::from(""));
+    }
+    f.render_widget(
+        Paragraph::new(Text::from(rows))
+            .block(Block::default().title(" Result ").borders(Borders::ALL)),
+        chunks[2],
+    );
 }
 
 fn transactions_ui(f: &mut Frame, app: &App, area: Rect) {
@@ -1719,7 +2543,7 @@ fn transactions_ui(f: &mut Frame, app: &App, area: Rect) {
     }
 
     // Build table rows
-    let header_cells = ["Time", "SKU", "Delta", "Ref", "WH"]
+    let header_cells = ["Time", "SKU", "Product", "Delta", "Ref", "WH"]
         .iter()
         .map(|h| Cell::from(*h).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
     let header = Row::new(header_cells).height(1).bottom_margin(1);
@@ -1728,11 +2552,17 @@ fn transactions_ui(f: &mut Frame, app: &App, area: Rect) {
         .txn_rows
         .iter()
         .map(|t| {
-            let time = &t.created_at[..19]; // truncate ISO to YYYY-MM-DD HH:MM:SS
+            let time = t.created_at.get(..19).unwrap_or(&t.created_at); // ISO -> YYYY-MM-DD HH:MM:SS
             let sku = t.sku.as_deref().unwrap_or("-");
+            let product = display_name(t.product_name.as_deref(), t.variant_label.as_deref());
             let delta = &t.delta_qty;
             let ref_id = t.reference_id.as_deref().unwrap_or("-");
-            let wh = t.warehouse_id.to_string();
+            let wh = t
+                .location_to
+                .as_deref()
+                .or(t.location_from.as_deref())
+                .map(String::from)
+                .unwrap_or_else(|| t.warehouse_id.to_string());
             let delta_style = if delta.as_f64().unwrap_or(0.0) >= 0.0 {
                 Style::default().fg(Color::Green)
             } else {
@@ -1741,6 +2571,7 @@ fn transactions_ui(f: &mut Frame, app: &App, area: Rect) {
             Row::new(vec![
                 Cell::from(time),
                 Cell::from(sku),
+                Cell::from(product),
                 Cell::from(delta.to_string()).style(delta_style),
                 Cell::from(ref_id),
                 Cell::from(wh),
@@ -1752,10 +2583,11 @@ fn transactions_ui(f: &mut Frame, app: &App, area: Rect) {
         rows,
         [
             Constraint::Length(20),
-            Constraint::Length(15),
+            Constraint::Length(18),
+            Constraint::Length(24),
             Constraint::Length(8),
             Constraint::Length(15),
-            Constraint::Length(6),
+            Constraint::Length(10),
         ],
     )
     .header(header)
@@ -2084,27 +2916,27 @@ fn products_ui(f: &mut Frame, app: &App, area: Rect) {
                 &mut ratatui::widgets::TableState::new().with_offset(app.pr_scroll));
         }
         PrMode::Detail => {
-            if let Some(id) = app.pr_selected {
-                if let Some(p) = app.pr_rows.iter().find(|r| r.id == id) {
-                    let popup = centered_rect(50, 40, chunks[2]);
-                    f.render_widget(Clear, popup);
-                    let lines = vec![
-                        Line::from(format!("  SKU        : {}", p.sku)),
-                        Line::from(format!("  Name       : {}", p.name)),
-                        Line::from(format!("  Price      : {}", p.price)),
-                        Line::from(format!("  Cost Price : (not loaded)")),
-                        Line::from(format!("  Category   : {}", p.category_name.as_deref().unwrap_or("-"))),
-                        Line::from(format!("  Active     : {}", if p.is_active { "Yes" } else { "No" })),
-                        Line::from(""),
-                        Line::from(Span::styled("  Esc to close", Style::default().fg(Color::DarkGray))),
-                    ];
-                    f.render_widget(
-                        Paragraph::new(Text::from(lines))
-                            .block(Block::default().title(" Product Detail ").borders(Borders::ALL))
-                            .style(Style::default()),
-                        popup,
-                    );
-                }
+            if let Some(id) = app.pr_selected
+                && let Some(p) = app.pr_rows.iter().find(|r| r.id == id)
+            {
+                let popup = centered_rect(50, 40, chunks[2]);
+                f.render_widget(Clear, popup);
+                let lines = vec![
+                    Line::from(format!("  SKU        : {}", p.sku)),
+                    Line::from(format!("  Name       : {}", p.name)),
+                    Line::from(format!("  Price      : {}", p.price)),
+                    Line::from("  Cost Price : (not loaded)"),
+                    Line::from(format!("  Category   : {}", p.category_name.as_deref().unwrap_or("-"))),
+                    Line::from(format!("  Active     : {}", if p.is_active { "Yes" } else { "No" })),
+                    Line::from(""),
+                    Line::from(Span::styled("  Esc to close", Style::default().fg(Color::DarkGray))),
+                ];
+                f.render_widget(
+                    Paragraph::new(Text::from(lines))
+                        .block(Block::default().title(" Product Detail ").borders(Borders::ALL))
+                        .style(Style::default()),
+                    popup,
+                );
             }
         }
         PrMode::Create | PrMode::Edit(_) => {
@@ -2186,6 +3018,364 @@ fn products_ui(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn adjustment_ui(f: &mut Frame, app: &App, area: Rect) {
+    // Layar pendek (24 baris khas PC gudang): field satu baris teks
+    // alih-alih kotak berbatas yang terjepit solver layout.
+    let compact = area.height < 30;
+    let field_h = if compact { 1 } else { 3 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(field_h),
+            Constraint::Min(if compact { 3 } else { 5 }),
+            Constraint::Length(field_h),
+            Constraint::Length(field_h),
+            Constraint::Length(field_h),
+            Constraint::Length(field_h),
+            Constraint::Length(field_h),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let status_style = if app.adj_status.starts_with("ERR") {
+        Style::default().fg(Color::Red)
+    } else if !app.adj_status.is_empty() {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default()
+    };
+    f.render_widget(
+        Paragraph::new(app.adj_status.as_str()).style(status_style),
+        chunks[0],
+    );
+
+    let search_style = if matches!(app.adj_focus, AdjFocus::Search) {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    if compact {
+        f.render_widget(
+            Paragraph::new(format!(
+                "Search SKU: {}  (ketik menyaring, ↑↓ pilih, Enter lanjut)",
+                app.adj_search
+            ))
+            .style(search_style),
+            chunks[1],
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(app.adj_search.as_str()).block(
+                Block::default()
+                    .title(" Search SKU — ketik untuk menyaring SKU dikenal ↑↓ pilih, Enter lanjut ")
+                    .borders(Borders::ALL)
+                    .style(search_style),
+            ),
+            chunks[1],
+        );
+    }
+
+    let filtered = adj_filtered(app);
+    let selected_pos = app.adj_selected_sku.as_ref().and_then(|sel| {
+        filtered.iter().position(|r| &r.sku == sel)
+    });
+    if filtered.is_empty() {
+        let hint = if app.adj_skus.is_empty() {
+            "Daftar SKU dikenal kosong.\n\nBila salak belum terhubung katalog, ketik SKU manual di Search lalu Enter."
+        } else {
+            "Tidak ada SKU cocok dengan pencarian ini."
+        };
+        f.render_widget(
+            Paragraph::new(hint)
+                .style(Style::default().fg(Color::DarkGray))
+                .alignment(Alignment::Center),
+            chunks[2],
+        );
+    } else {
+        let header = Row::new(
+            ["SKU", "Produk (varian)"]
+                .iter()
+                .map(|h| Cell::from(*h).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+        )
+        .height(1)
+        .bottom_margin(1);
+        let rows: Vec<Row> = filtered
+            .iter()
+            .map(|r| {
+                Row::new(vec![
+                    Cell::from(r.sku.as_str()),
+                    Cell::from(display_name(
+                        r.product_name.as_deref(),
+                        r.variant_label.as_deref(),
+                    )),
+                ])
+            })
+            .collect();
+        let table = Table::new(rows, [Constraint::Length(18), Constraint::Length(40)])
+            .header(header)
+            .block(Block::default().title(" SKU Dikenal (salak /known-skus) ").borders(Borders::ALL))
+            .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_symbol(">> ");
+        let offset = selected_pos.map(|p| p.saturating_sub(2)).unwrap_or(0);
+        let mut state = ratatui::widgets::TableState::new().with_offset(offset);
+        state.select(selected_pos);
+        f.render_stateful_widget(table, chunks[2], &mut state);
+    }
+
+    let fields = [
+        ("Delta (+/-)", app.adj_delta.as_str(), &app.adj_focus, AdjFocus::Delta),
+        ("Lokasi / Warehouse", app.adj_location.as_str(), &app.adj_focus, AdjFocus::Location),
+        ("Reference (opsional)", app.adj_reference.as_str(), &app.adj_focus, AdjFocus::Reference),
+        ("Notes (opsional)", app.adj_notes.as_str(), &app.adj_focus, AdjFocus::Notes),
+    ];
+    for (i, (label, value, focus, expected)) in fields.iter().enumerate() {
+        let style = if **focus == *expected {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        if compact {
+            f.render_widget(
+                Paragraph::new(format!("{label}: {value}")).style(style),
+                chunks[3 + i],
+            );
+        } else {
+            f.render_widget(
+                Paragraph::new(*value)
+                    .block(Block::default().title(format!(" {label} ")).borders(Borders::ALL).style(style)),
+                chunks[3 + i],
+            );
+        }
+    }
+
+    let btn_style = if matches!(app.adj_focus, AdjFocus::Button) {
+        Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let btn_label = match &app.adj_selected_sku {
+        Some(sku) => format!("[ Adjust {sku} ]"),
+        None => "[ Adjust ]".to_string(),
+    };
+    if compact {
+        f.render_widget(
+            Paragraph::new(btn_label).style(btn_style).alignment(Alignment::Center),
+            chunks[7],
+        );
+    } else {
+        f.render_widget(
+            Paragraph::new(btn_label)
+                .block(Block::default().borders(Borders::ALL))
+                .style(btn_style)
+                .alignment(Alignment::Center),
+            chunks[7],
+        );
+    }
+
+    f.render_widget(
+        Paragraph::new("Tab: field berikutnya  |  Enter di Search: kunci SKU  |  Enter di tombol: kirim koreksi  |  Esc: mode pindah tab")
+            .style(Style::default().fg(Color::DarkGray))
+            .alignment(Alignment::Center),
+        chunks[8],
+    );
+}
+
+fn opname_ui(f: &mut Frame, app: &App, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let loc_style = if matches!(app.op_mode, OpMode::Setup) {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    f.render_widget(
+        Paragraph::new(app.op_location.as_str()).block(
+            Block::default()
+                .title(" Lokasi Opname ")
+                .borders(Borders::ALL)
+                .style(loc_style),
+        ),
+        chunks[0],
+    );
+
+    let status_style = if app.op_status.starts_with("ERR") {
+        Style::default().fg(Color::Red)
+    } else if !app.op_status.is_empty() {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default()
+    };
+    f.render_widget(
+        Paragraph::new(app.op_status.as_str()).style(status_style),
+        chunks[1],
+    );
+
+    match app.op_mode {
+        OpMode::Confirm => {
+            let (counted, changed, total_delta) = opname_variance(&app.op_rows);
+            // Total taruh di atas: daftar baris bisa lebih panjang dari
+            // layar (Paragraph tidak di-scroll), ringkasan harus tetap
+            // terlihat sebelum staff menekan Enter.
+            let mut lines: Vec<Line> = vec![
+                Line::from(format!(
+                    "  Opname {} @ {} — periksa varians sebelum kirim:",
+                    app.op_opname_id,
+                    app.op_location.trim()
+                )),
+                Line::from(format!(
+                    "  Ringkasan: {counted} baris dihitung, {changed} baris berubah, total varians {total_delta:+} pcs."
+                )),
+                Line::from("  Baris yang qty fisiknya kosong tidak dikirim dan tidak diubah stoknya."),
+                Line::from(""),
+            ];
+            for row in app
+                .op_rows
+                .iter()
+                .filter(|r| r.qty_physical.trim().parse::<i64>().is_ok())
+            {
+                let physical: i64 = row.qty_physical.trim().parse().unwrap_or(0);
+                let delta = physical.saturating_sub(row.qty_system);
+                let delta_style = if delta > 0 {
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+                } else if delta < 0 {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(format!(
+                        "  {} — {}: sistem {} → fisik {}  (",
+                        row.sku,
+                        display_name(row.product_name.as_deref(), row.variant_label.as_deref()),
+                        row.qty_system,
+                        physical
+                    )),
+                    Span::styled(format!("{delta:+}"), delta_style),
+                    Span::raw(")"),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Enter = KIRIM opname ini  |  Esc = kembali hitung / perbaiki",
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            f.render_widget(
+                Paragraph::new(Text::from(lines)).block(
+                    Block::default()
+                        .title(" Konfirmasi Varians Opname ")
+                        .borders(Borders::ALL),
+                ),
+                chunks[2],
+            );
+        }
+        _ => {
+            if app.op_rows.is_empty() {
+                f.render_widget(
+                    Paragraph::new(
+                        "1) Isi Lokasi lalu Enter — sheet semua SKU dikenal di lokasi itu dimuat dari salak (termasuk stok 0).\n\n2) ↑↓ pindah baris, ketik qty fisik hasil hitung.\n\n3) Enter — periksa ringkasan varians, baru kirim.",
+                    )
+                    .style(Style::default().fg(Color::DarkGray))
+                    .alignment(Alignment::Center),
+                    chunks[2],
+                );
+            } else {
+                let header = Row::new(
+                    ["SKU", "Produk (varian)", "Sistem", "Fisik", "Varians"]
+                        .iter()
+                        .map(|h| Cell::from(*h).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
+                )
+                .height(1)
+                .bottom_margin(1);
+                let selected = app.op_selected;
+                let counting = matches!(app.op_mode, OpMode::Counting);
+                let rows: Vec<Row> = app
+                    .op_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| {
+                        let physical = r.qty_physical.trim();
+                        let (var_text, var_style) = match physical.parse::<i64>() {
+                            Ok(p) => {
+                                let d = p.saturating_sub(r.qty_system);
+                                let style = if d > 0 {
+                                    Style::default().fg(Color::Green)
+                                } else if d < 0 {
+                                    Style::default().fg(Color::Red)
+                                } else {
+                                    Style::default().fg(Color::DarkGray)
+                                };
+                                (format!("{d:+}"), style)
+                            }
+                            Err(_) => ("—".to_string(), Style::default().fg(Color::DarkGray)),
+                        };
+                        let physical_style = if counting && idx == selected {
+                            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        Row::new(vec![
+                            Cell::from(r.sku.as_str()),
+                            Cell::from(display_name(
+                                r.product_name.as_deref(),
+                                r.variant_label.as_deref(),
+                            )),
+                            Cell::from(r.qty_system.to_string()),
+                            Cell::from(if physical.is_empty() { "—".to_string() } else { physical.to_string() })
+                                .style(physical_style),
+                            Cell::from(var_text).style(var_style),
+                        ])
+                    })
+                    .collect();
+                let table = Table::new(
+                    rows,
+                    [
+                        Constraint::Length(18),
+                        Constraint::Length(32),
+                        Constraint::Length(10),
+                        Constraint::Length(10),
+                        Constraint::Length(10),
+                    ],
+                )
+                .header(header)
+                .block(
+                    Block::default()
+                        .title(format!(" Sheet Opname @ {} ", app.op_location.trim()))
+                        .borders(Borders::ALL),
+                )
+                .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+                .highlight_symbol(">> ");
+                let offset = app.op_selected.saturating_sub(5);
+                let mut state = ratatui::widgets::TableState::new().with_offset(offset);
+                state.select(Some(app.op_selected.min(app.op_rows.len() - 1)));
+                f.render_stateful_widget(table, chunks[2], &mut state);
+            }
+        }
+    }
+
+    let help = match app.op_mode {
+        OpMode::Setup => "Enter: muat sheet lokasi  |  Tab: ke mode hitung (bila sheet sudah dimuat)  |  Esc: mode pindah tab",
+        OpMode::Counting => "↑↓: pindah baris  |  ketik angka: qty fisik  |  Enter: ringkasan varians  |  Esc/Tab: kembali ke lokasi",
+        OpMode::Confirm => "Enter: KIRIM opname  |  Esc: kembali hitung",
+    };
+    f.render_widget(
+        Paragraph::new(help)
+            .style(Style::default().fg(Color::DarkGray))
+            .alignment(Alignment::Center),
+        chunks[3],
+    );
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -2204,4 +3394,116 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op_row(sku: &str, qty_system: i64, qty_physical: &str) -> OpnameRow {
+        OpnameRow {
+            sku: sku.into(),
+            product_name: None,
+            variant_label: None,
+            qty_system,
+            qty_physical: qty_physical.into(),
+        }
+    }
+
+    #[test]
+    fn display_name_combines_product_and_variant() {
+        assert_eq!(
+            display_name(Some("Salad Buah"), Some("ukuran: besar")),
+            "Salad Buah (ukuran: besar)"
+        );
+        assert_eq!(display_name(Some("Salad Buah"), None), "Salad Buah");
+        assert_eq!(display_name(None, Some("ukuran: besar")), "ukuran: besar");
+        assert_eq!(display_name(None, None), "-");
+        assert_eq!(display_name(Some("  "), Some("")), "-");
+    }
+
+    #[test]
+    fn human_error_translates_salak_details() {
+        assert!(human_error(400, r#"{"detail":"Insufficient stock"}"#).contains("Stok tidak cukup"));
+        assert!(human_error(404, r#"{"detail":"SKU not found"}"#).contains("tidak dikenal"));
+        assert!(human_error(400, r#"{"detail":"delta must not be zero"}"#).contains("tidak boleh 0"));
+        assert!(
+            human_error(400, r#"{"detail":"unknown sku: abc-1"}"#)
+                .contains("abc-1 tidak dikenal katalog")
+        );
+        assert!(
+            human_error(400, r#"{"detail":"archived sku: abc-1"}"#).contains("diarsipkan")
+        );
+        assert!(human_error(500, r#"{"detail":"Internal server error"}"#).contains("500"));
+        // Detail tak dikenal diteruskan apa adanya + status.
+        assert_eq!(
+            human_error(400, r#"{"detail":"sesuatu lain"}"#),
+            "sesuatu lain (HTTP 400)"
+        );
+    }
+
+    #[test]
+    fn human_error_handles_empty_body_from_auth_middleware() {
+        assert!(human_error(401, "").contains("401"));
+        assert!(human_error(403, "").contains("403"));
+        assert!(human_error(401, "bukan json").contains("401"));
+    }
+
+    #[test]
+    fn validate_adjust_rejects_bad_input() {
+        assert!(validate_adjust("", "5", "1").is_err());
+        assert!(validate_adjust("abc-1", "0", "1").is_err());
+        assert!(validate_adjust("abc-1", "banyak", "1").is_err());
+        assert!(validate_adjust("abc-1", "5", "  ").is_err());
+        assert_eq!(
+            validate_adjust(" abc-1 ", "-2", " gudang-1 ").unwrap(),
+            ("abc-1".to_string(), -2, "gudang-1".to_string())
+        );
+        assert_eq!(
+            validate_adjust("abc-1", "+5", "1").unwrap().1,
+            5
+        );
+    }
+
+    #[test]
+    fn build_opname_counts_skips_blank_rows_and_validates() {
+        let rows = vec![
+            op_row("a-1", 10, "12"),
+            op_row("b-2", 3, ""),
+            op_row("c-3", 0, "0"),
+        ];
+        assert_eq!(
+            build_opname_counts(&rows).unwrap(),
+            vec![("a-1".to_string(), 12), ("c-3".to_string(), 0)]
+        );
+        assert!(build_opname_counts(&[op_row("a-1", 1, "")]).is_err());
+        assert!(build_opname_counts(&[op_row("a-1", 1, "-1")]).is_err());
+        assert!(build_opname_counts(&[op_row("a-1", 1, "x")]).is_err());
+    }
+
+    #[test]
+    fn opname_variance_summarizes_counted_changed_total() {
+        let rows = vec![
+            op_row("a-1", 10, "12"), // +2 berubah
+            op_row("b-2", 3, "3"),   // 0 tidak berubah
+            op_row("c-3", 5, ""),    // belum dihitung
+            op_row("d-4", 5, "1"),   // -4 berubah
+        ];
+        assert_eq!(opname_variance(&rows), (3, 2, -2));
+    }
+
+    #[test]
+    fn opname_id_format_is_unique_shaped_and_short() {
+        let id = make_opname_id_at(1_700_000_000, 42, 1234);
+        assert_eq!(id, "opname-1700000000-042-1234");
+        assert!(id.len() <= 128);
+        assert_ne!(new_opname_id(), "");
+    }
+
+    #[test]
+    fn urlencoding_handles_space_and_utf8() {
+        assert_eq!(urlencoding("gudang 1"), "gudang+1");
+        assert_eq!(urlencoding("a-b_c.d"), "a-b_c.d");
+        assert_eq!(urlencoding("é"), "%C3%A9");
+    }
 }
