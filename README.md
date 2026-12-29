@@ -4,7 +4,7 @@ Terminal-based warehouse management for Salad Buah ERP. Keyboard-driven, runs on
 
 ```
 ┌─ Duwet ───────────────────────────────────────────┐
-| Stock In [0] | Stock Out [1] | Check [2] | Transactions [3] | Categories [4]
+| Stock In [0] | Stock Out [1] | Check [2] | Transactions [3] | Categories [4] | … | Adjustment [7] | Opname [8]
 │────────────────────────────────────────────────────│
 │ ┌─ SKU ────────┐  ┌─ Quantity ──┐  ┌─ Warehouse ┐ │
 │ │ PRD-001      │  │ 10          │  │ 1          │ │
@@ -33,6 +33,8 @@ Duwet TUI ──Login──→ Salak (:8000) POST /auth/login → Mangosteen
     ├─ Stock Out ─→ Salak (:8000) POST /stock-out
     ├─ Check ────→ Salak (:8000) GET /inventory?sku=X
     ├─ Transactions → Salak (:8000) GET /inventory/transactions
+    ├─ Adjustment ─→ GET /known-skus, lalu POST /stock-adjust
+    ├─ Opname ────→ GET /opname-sheet?location=X, lalu POST /opname
     └─ Categories ─→ Salak (:8000) GET/POST/PUT/DELETE /categories
 ```
 
@@ -76,6 +78,10 @@ cd ~/duwet
 
 ```env
 SALAK_URL=http://192.168.1.10:8000
+# Optional: skip the login screen with a pre-issued token (salak dev
+# without IAM, or an externally managed session). Leave empty to log
+# in through the TUI login screen instead.
+# SALAK_TOKEN=
 ```
 
 ## Navigation
@@ -85,8 +91,8 @@ SALAK_URL=http://192.168.1.10:8000
 | `Tab` | Next field |
 | `Shift+Tab` | Previous field |
 | `Enter` | Submit / Fetch |
-| `Esc` | Clear / Normal mode |
-| `1/2/3/4/5` | Switch tab |
+| `Esc` | Clear / Normal mode (in Adjustment/Opname: back one step; press again for tab-switch mode) |
+| `1`-`9` | Switch tab (in Adjustment/Opname edit mode digits type into the form; `Esc` first to switch tabs) |
 | `↑/↓` | Scroll table |
 | `n` | New item (Categories) |
 | `d` | Delete (Categories) |
@@ -105,13 +111,31 @@ SALAK_URL=http://192.168.1.10:8000
 ### Check (3)
 - SKU lookup
 - GET Salak `/inventory?sku=X`
-- Shows product ID, name, current stock
+- Shows product name + variant label, location, and current stock per location
 
 ### Transactions (4)
 - Read-only transaction history
 - GET Salak `/inventory/transactions?limit=50`
-- Table: Time | SKU | Delta (color-coded) | Reference | Warehouse
+- Table: Time | SKU | Product (name + variant) | Delta (color-coded) | Reference | Warehouse
 - `↑/↓` to scroll, Enter to refresh
+
+### Adjustment (8)
+- Signed stock correction: pick a SKU from Salak's known SKUs (`GET /known-skus`)
+  by typing to filter, `↑/↓` to choose, Enter to confirm; if the catalog cache
+  is empty, type a SKU manually instead
+- Fields: signed Delta (`5` adds, `-2` subtracts, `0` rejected), Location,
+  optional Reference and Notes
+- POST to Salak `/stock-adjust` (requires a login token with a mutating role
+  when Salak runs with IAM)
+
+### Opname (9)
+- Opname-lite: type a location, Enter loads the sheet (`GET /opname-sheet`) —
+  every known active SKU at that location, including zero stock
+- `↑/↓` moves between rows, typing sets the physical count; rows left blank
+  are not submitted and stay unchanged
+- Enter shows a variance summary (system → physical, delta per row + totals)
+  before anything is sent; Enter again submits one `POST /opname` with a fresh
+  `opname_id` (safe to retry: Salak treats a replay as a duplicate)
 
 ### Categories (5)
 - Full CRUD: Create, Read, Update, Delete via Salak `/categories`
